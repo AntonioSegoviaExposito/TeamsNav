@@ -1,5 +1,5 @@
-import { createHash } from 'crypto';
-import { mkdir, readFile, rename, writeFile } from 'fs/promises';
+import { createHash, randomBytes } from 'crypto';
+import { mkdir, readFile, rename, unlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
 
@@ -24,13 +24,20 @@ export async function load(name, fallback) {
   }
 }
 
-// Atomic write: several MCP clients may share the cache folder.
+let tmpSeq = 0;
+
+// Atomic write: several MCP clients or concurrent tool calls may share the cache folder.
 export async function save(name, data) {
   const file = join(CACHE, name);
   await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  await writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
-  await rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${++tmpSeq}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify(data), { mode: 0o600 });
+    await rename(tmp, file);
+  } catch (e) {
+    await unlink(tmp).catch(() => {});
+    throw e;
+  }
 }
 
 // ---- Auth: device-code sign-in once, then silent refresh. One access token per scope set.

@@ -6,9 +6,23 @@ import { sleep } from './graph.js';
 import { around, channelPosts, latest, listChats, me, resolveTarget, search, send, since } from './teams.js';
 
 const pad = (n) => String(n).padStart(2, '0');
-const when = (iso) => {
-  const d = new Date(iso);
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const dateOnly = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const when = (input) => {
+  const d = new Date(input);
+  return `${dateOnly(d)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+};
+const relative = (iso, now = Date.now()) => {
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) return '?';
+  const diff = now - ms;
+  if (diff < 60_000) return 'just now';
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${mins}m ago`;
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  return dateOnly(new Date(ms));
 };
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
 const MAX_TEXT = 600;
@@ -44,16 +58,21 @@ tool(
   'teams_chats',
   {
     title: 'List Teams chats',
-    description: 'List the signed-in user\'s Teams chats (1:1, group and meeting chats), most recent first. Each row: chat handle (C…), type, name, time and sender of the last message, and [unread] when the user has not read it. Pass `query` to keep only chats whose name contains it (for 1:1 chats the name is the other person). Use the handle with teams_read, teams_send or teams_chat_mode.',
+    description: 'List the signed-in user\'s Teams chats, most recent first. Defaults to 1:1 chats (`type: "1:1"`) and excludes hidden chats; pass `type: "group"`, `"meeting"`, or `"all"` to widen the search, `includeHidden: true` to include hidden chats, or `maxMembers` to limit group size. Each row: chat handle (C…), type, name, relative time and sender of the last message, and [unread]/[hidden] flags. Pass `query` to keep only chats whose name contains it (for 1:1 chats the name is the other person). Use the handle with teams_read, teams_send or teams_chat_mode.',
     inputSchema: {
+      type: z.enum(['1:1', 'group', 'meeting', 'all']).optional().describe('Chat type to list: "1:1" (default), "group", "meeting", or "all".'),
       query: z.string().optional().describe('Text the chat name must contain, e.g. a person or a group topic.'),
       limit: z.number().int().min(1).max(100).optional().describe('Rows to return (default 20).'),
+      includeHidden: z.boolean().optional().describe('Include hidden chats (default false).'),
+      maxMembers: z.number().int().min(1).optional().describe('Only include chats with at most this many members (requests member list from Graph).'),
     },
   },
-  async ({ query, limit = 20 }) => {
-    const rows = await listChats({ query, limit });
-    const head = `CHATS  ·  ${rows.length} ${query ? `matching "${query}"` : 'most recent'}`;
-    const body = rows.map(r => `${r.handle}  ${r.type.padEnd(7)}  ${r.name}  ·  ${when(r.at)}  ${clip((r.preview ?? '').replace(/\n/g, ' '), 80)}${r.unread ? '  [unread]' : ''}`);
+  async ({ type = '1:1', query, limit = 20, includeHidden = false, maxMembers }) => {
+    const rows = await listChats({ type, query, limit, includeHidden, maxMembers });
+    const now = Date.now();
+    const extra = [maxMembers !== undefined && `maxMembers=${maxMembers}`, includeHidden && 'includeHidden'].filter(Boolean).join('  ·  ');
+    const head = `CHATS  ·  type=${type}${extra ? `  ·  ${extra}` : ''}  ·  ${rows.length} ${query ? `matching "${query}"` : 'most recent'}  ·  now ${when(now)}`;
+    const body = rows.map(r => `${r.handle}  ${r.type.padEnd(7)}  ${r.name}  ·  ${relative(r.at, now)}  ${clip((r.preview ?? '').replace(/\n/g, ' '), 80)}${r.unread ? '  [unread]' : ''}${r.hidden ? '  [hidden]' : ''}`);
     return [head, '', ...body].join('\n') + (rows.length ? '' : 'No chats.');
   },
 );
@@ -62,17 +81,24 @@ tool(
   'teams_search',
   {
     title: 'Search Teams messages',
-    description: 'Search the Teams messages the signed-in user can see (chats and channels) by keywords. Uses Microsoft Search: words, "exact phrases", OR. Results are ranked by relevance; each line starts with a message handle (C…/id in chats, K…/id in channels), then date, place, sender and a snippet. Pass a handle to teams_read to see what was said before and after it. Page with `offset`.',
+    description: 'Search the Teams messages the signed-in user can see (chats and channels) by keywords. Uses Microsoft Search: words, "exact phrases", OR. Filter with `type` (`chat`, `channel`, `1:1`, `group`, `all`), `from` (sender name or email), and `after`/`before` dates (YYYY-MM-DD or ISO-8601). Results are ranked by relevance; each line starts with a message handle (C…/id in chats, K…/id in channels), then relative time, place, sender and a snippet. Pass a handle to teams_read to see what was said before and after it. Page with `offset`.',
     inputSchema: {
       query: z.string().min(1).describe('Keywords to search for.'),
+      type: z.enum(['all', 'chat', 'channel', '1:1', 'group']).optional().describe('Scope filter: "all" (default), "chat", "channel", "1:1", or "group".'),
+      from: z.string().optional().describe('Filter by sender display name or email.'),
+      after: z.string().optional().describe('Only messages on or after this date/time (YYYY-MM-DD or ISO-8601).'),
+      before: z.string().optional().describe('Only messages on or before this date/time (YYYY-MM-DD or ISO-8601).'),
       limit: z.number().int().min(1).max(100).optional().describe('Results to return (default 20).'),
       offset: z.number().int().min(0).optional().describe('Results to skip, for the next page (default 0).'),
     },
   },
-  async ({ query, limit = 20, offset = 0 }) => {
-    const { total, more, hits } = await search(query, limit, offset);
-    const head = `SEARCH "${query}"  ·  ${hits.length ? `${offset + 1}-${offset + hits.length}` : 0} of ${total}${more ? `  ·  next page: offset ${offset + hits.length}` : ''}`;
-    const body = hits.map(h => `${h.place.alias}/${h.id}  ${when(h.at)}  ${h.place.name}  ·  ${h.from}: ${h.text.replace(/\n/g, ' ')}`);
+  async ({ query, type = 'all', from, after, before, limit = 20, offset = 0 }) => {
+    const { total, more, hits, nextOffset } = await search(query, limit, offset, { type, from, after, before });
+    const now = Date.now();
+    const filters = [type !== 'all' && `type=${type}`, from && `from="${from}"`, after && `after=${after}`, before && `before=${before}`].filter(Boolean).join('  ·  ');
+    const range = type === 'all' ? (hits.length ? `${offset + 1}-${offset + hits.length}` : '0') : `${hits.length} matched`;
+    const head = `SEARCH "${query}"${filters ? `  ·  ${filters}` : ''}  ·  ${range} of ${total}${more ? `  ·  next page: offset ${nextOffset}` : ''}  ·  now ${when(now)}`;
+    const body = hits.map(h => `${h.place.alias}/${h.id}  ${relative(h.at, now)}  ${h.place.name}  ·  ${h.from}: ${h.text.replace(/\n/g, ' ')}`);
     return [head, '', ...body].join('\n');
   },
 );
@@ -97,10 +123,12 @@ tool(
   async ({ target, before, after = 10 }) => {
     const conv = await resolveTarget(target);
     const { id: myId } = await me();
-    const head = `${conv.kind.toUpperCase()} ${conv.handle}  ·  ${conv.title}`;
+    const now = Date.now();
+    const baseHead = `${conv.kind.toUpperCase()} ${conv.handle}  ·  ${conv.title}`;
+    const head = `${baseHead}  ·  now ${when(now)}`;
     if (conv.kind === 'channel') {
       const posts = await channelPosts(conv, before ?? 20);
-      return [`${head}  ·  latest ${posts.length} posts`, '', ...posts.map(m => line(conv.handle, m, myId))].join('\n');
+      return [`${baseHead}  ·  latest ${posts.length} posts  ·  now ${when(now)}`, '', ...posts.map(m => line(conv.handle, m, myId))].join('\n');
     }
     if (!conv.messageId) {
       const { messages, older } = await latest(conv, before ?? 20);

@@ -4,7 +4,9 @@ import { CHANNEL_SCOPES, CHAT_SCOPES, accessToken, graph, load, save } from './g
 const PAGE_CAP = 20; // Graph pages (up to 50 messages each) fetched by a single read
 const FRESH_MS = 10_000; // a conversation's newest messages are re-fetched at most this often
 const CHAT_TYPES = { oneOnOne: '1:1', group: 'group', meeting: 'meeting' };
+const GRAPH_CHAT_TYPES = { '1:1': 'oneOnOne', group: 'group', meeting: 'meeting' };
 const SELF_CHAT = '48:notes';
+const GUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const enc = encodeURIComponent;
 const time = (iso) => Date.parse(iso);
 const byTime = (a, b) => time(a.at) - time(b.at) || a.id.localeCompare(b.id);
@@ -90,11 +92,17 @@ async function getState() {
   return (state ??= fresh(await load('state.json', {})));
 }
 
+let persistQueue = Promise.resolve();
+
 async function persist() {
-  const disk = fresh(await load('state.json', {}));
-  for (const k of ['chats', 'channels', 'aliases', 'roots']) state[k] = { ...disk[k], ...state[k] };
-  state.me ??= disk.me;
-  await save('state.json', state);
+  const run = persistQueue.then(async () => {
+    const disk = fresh(await load('state.json', {}));
+    for (const k of ['chats', 'channels', 'aliases', 'roots']) state[k] = { ...disk[k], ...state[k] };
+    state.me ??= disk.me;
+    await save('state.json', state);
+  });
+  persistQueue = run.catch(() => {});
+  return run;
 }
 
 // Handles are derived from the Graph id, so they are stable across processes and cache wipes.
@@ -180,7 +188,7 @@ async function nameChats(chatIds) {
 }
 
 async function nameChannels(channels) {
-  await mapLimit(channels.filter(c => !c.name), 8, async (ch) => {
+  await mapLimit(channels.filter(c => (!c.name || c.name === '? › ?') && c.teamId && GUID_RE.test(c.teamId)), 8, async (ch) => {
     const opts = { scopes: CHANNEL_SCOPES };
     const [team, channel] = await Promise.all([
       graph(`/teams/${ch.teamId}?$select=displayName`, opts).catch(() => ({ displayName: '?' })),
@@ -192,17 +200,21 @@ async function nameChannels(channels) {
 
 // ---- Chats
 
-export async function listChats({ query, limit }) {
+export async function listChats({ query, limit, type = '1:1', includeHidden = false, maxMembers }) {
   await getState();
   const { id: myId } = await me();
   const q = query?.toLowerCase();
+  const graphType = GRAPH_CHAT_TYPES[type];
+  const filter = graphType ? `&$filter=chatType eq '${graphType}'` : '';
+  const expand = maxMembers !== undefined ? 'lastMessagePreview,members' : 'lastMessagePreview';
   const rows = [];
-  let url = '/me/chats?$top=50&$expand=lastMessagePreview&$orderby=lastMessagePreview/createdDateTime desc';
+  let url = `/me/chats?$top=50&$expand=${expand}&$orderby=lastMessagePreview/createdDateTime desc${filter}`;
   for (let page = 0; url && rows.length < limit && page < 10; page++) {
     const { value, '@odata.nextLink': next } = await graph(url);
-    const visible = value.filter(c => !c.viewpoint?.isHidden);
-    await describeChats(visible);
-    for (const c of visible) {
+    const visible = includeHidden ? value : value.filter(c => !c.viewpoint?.isHidden);
+    const candidates = maxMembers !== undefined ? visible.filter(c => !c.members || c.members.length <= maxMembers) : visible;
+    await describeChats(candidates);
+    for (const c of candidates) {
       const meta = state.chats[c.id];
       if (q && !meta.name.toLowerCase().includes(q)) continue;
       const last = c.lastMessagePreview;
@@ -214,6 +226,7 @@ export async function listChats({ query, limit }) {
         at: last?.createdDateTime ?? c.lastUpdatedDateTime,
         preview: last && `${last.from?.user?.displayName ?? '?'}: ${htmlToText(last.body?.content)}`,
         unread: !!last && last.from?.user?.id !== myId && (!read || time(read) < time(last.createdDateTime)),
+        hidden: !!c.viewpoint?.isHidden,
       });
     }
     url = next;
@@ -370,13 +383,18 @@ export async function resolveTarget(target) {
   if (id && part[0] === 'C') conv = await chatConversation(id);
   else if (id) {
     const channel = state.channels[id];
-    await nameChannels([channel]);
-    const base = { teamId: channel.teamId, channelId: channel.channelId, handle: channel.alias, title: `channel · ${channel.name}` };
-    const rootId = messageId && (await threadRoot(channel, messageId));
-    conv = rootId ? { ...base, kind: 'thread', rootId, key: `${channel.channelId}|${rootId}` } : { ...base, kind: 'channel' };
+    if (!channel?.teamId || !GUID_RE.test(channel.teamId)) {
+      if (!channel?.channelId) throw new Error(`invalid cached channel handle "${part}"`);
+      conv = await chatConversation(channel.channelId);
+    } else {
+      await nameChannels([channel]);
+      const base = { teamId: channel.teamId, channelId: channel.channelId, handle: channel.alias, title: `channel · ${channel.name}` };
+      const rootId = messageId && (await threadRoot(channel, messageId));
+      conv = rootId ? { ...base, kind: 'thread', rootId, key: `${channel.channelId}|${rootId}` } : { ...base, kind: 'channel' };
+    }
   } else if (/^\d+:.+/.test(part)) conv = await chatConversation(part);
   else {
-    const matches = await listChats({ query: part, limit: 10 });
+    const matches = await listChats({ query: part, limit: 10, type: 'all' });
     if (matches.length !== 1) {
       const list = matches.map(r => `${r.handle}  ${r.type}  ${r.name}`).join('\n');
       if (matches.length) throw new Error(`"${part}" matches ${matches.length} chats; use a handle:\n${list}`);
@@ -400,27 +418,102 @@ export async function send(conv, text) {
 
 // ---- Search
 
-export async function search(query, limit, offset) {
+function webUrlGroupId(webUrl) {
+  if (!webUrl) return null;
+  try {
+    const g = new URL(webUrl).searchParams.get('groupId');
+    return g && GUID_RE.test(g) ? g : null;
+  } catch {
+    return null;
+  }
+}
+
+function searchPlace(r) {
+  const ch = r.channelIdentity;
+  const teamId = (ch?.teamId && GUID_RE.test(ch.teamId) ? ch.teamId : null) ?? webUrlGroupId(r.webUrl);
+  if (ch?.channelId && teamId) return { place: channelMeta(teamId, ch.channelId), chatId: null };
+  const chatId = r.chatId || ch?.channelId;
+  if (chatId) return { place: chatMeta(chatId), chatId };
+  return null;
+}
+
+function parseBound(value, endOfDay = false) {
+  if (!value) return null;
+  const iso = /^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}Z` : value;
+  const ms = Date.parse(iso);
+  if (Number.isNaN(ms)) throw new Error(`invalid date "${value}" (use YYYY-MM-DD or ISO-8601)`);
+  return { ms, kql: new Date(ms).toISOString().slice(0, 10) };
+}
+
+export async function search(query, limit, offset, { type = 'all', from, after, before } = {}) {
   await getState();
-  const res = await graph('/search/query', {
-    method: 'POST',
-    scopes: await channelScopes(),
-    body: { requests: [{ entityTypes: ['chatMessage'], query: { queryString: query }, from: offset, size: limit }] },
-  });
-  const box = res.value?.[0]?.hitsContainers?.[0] ?? {};
-  const hits = (box.hits ?? []).map(({ resource: r, summary }) => {
-    const ch = r.channelIdentity?.channelId && r.channelIdentity;
-    return {
-      place: ch ? channelMeta(ch.teamId, ch.channelId) : chatMeta(r.chatId),
-      chatId: ch ? null : r.chatId,
-      id: r.id,
-      at: r.createdDateTime,
-      from: r.from?.emailAddress?.name ?? '?',
-      text: htmlToText((summary ?? '').replace(/<ddd\/>/g, '…')),
-    };
-  });
-  await nameChats([...new Set(hits.filter(h => h.chatId).map(h => h.chatId))]);
-  await nameChannels([...new Set(hits.filter(h => !h.chatId).map(h => h.place))]);
+  const afterBound = parseBound(after, false);
+  const beforeBound = parseBound(before, true);
+  const extra = [];
+  if (from) extra.push(`from:"${from.replace(/"/g, '')}"`);
+  if (afterBound) extra.push(`sent>=${afterBound.kql}`);
+  if (beforeBound) extra.push(`sent<=${beforeBound.kql}`);
+  const queryString = extra.length ? `(${query}) ${extra.join(' ')}` : query;
+  const fromLower = from?.toLowerCase();
+  const scopes = await channelScopes();
+  const pageSize = type === 'all' ? limit : Math.min(Math.max(limit * 2, 25), 50);
+  const maxPages = type === 'all' ? 1 : 5;
+
+  const hits = [];
+  let cursor = offset;
+  let total = 0;
+  let more = false;
+
+  for (let page = 0; page < maxPages && hits.length < limit; page++) {
+    const res = await graph('/search/query', {
+      method: 'POST',
+      scopes,
+      body: { requests: [{ entityTypes: ['chatMessage'], query: { queryString }, from: cursor, size: pageSize }] },
+    });
+    const box = res.value?.[0]?.hitsContainers?.[0] ?? {};
+    const raw = box.hits ?? [];
+    total = box.total ?? total;
+    more = !!box.moreResultsAvailable;
+    if (!raw.length) break;
+
+    const batch = raw.map(({ resource: r, summary }) => {
+      const loc = searchPlace(r);
+      if (!loc) return null;
+      return {
+        place: loc.place,
+        chatId: loc.chatId,
+        id: r.id,
+        at: r.createdDateTime,
+        from: r.from?.emailAddress?.name ?? '?',
+        fromAddress: r.from?.emailAddress?.address ?? '',
+        text: htmlToText((summary ?? '').replace(/<ddd\/>/g, '…')),
+      };
+    }).filter(Boolean);
+
+    if (type !== 'channel') await nameChats([...new Set(batch.filter(h => h.chatId).map(h => h.chatId))]);
+    if (type === 'all' || type === 'channel') await nameChannels([...new Set(batch.filter(h => !h.chatId).map(h => h.place))]);
+
+    let consumed = 0;
+    for (const h of batch) {
+      consumed++;
+      if (type === 'chat' && !h.chatId) continue;
+      if (type === 'channel' && h.chatId) continue;
+      if ((type === '1:1' || type === 'group') && (!h.chatId || h.place.type !== type)) continue;
+      if (fromLower && !h.from.toLowerCase().includes(fromLower) && !h.fromAddress.toLowerCase().includes(fromLower)) continue;
+      const atMs = time(h.at);
+      if (afterBound && atMs < afterBound.ms) continue;
+      if (beforeBound && atMs > beforeBound.ms) continue;
+      hits.push(h);
+      if (hits.length >= limit) break;
+    }
+    cursor += consumed;
+    if (consumed < raw.length) {
+      more = true;
+      break;
+    }
+    if (!more) break;
+  }
+
   await persist();
-  return { total: box.total ?? 0, more: !!box.moreResultsAvailable, hits };
+  return { total, more, hits, nextOffset: cursor };
 }

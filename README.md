@@ -51,8 +51,8 @@ The first tool call returns a Microsoft device-code message (URL + code). The ag
 
 | Tool | Does |
 |------|------|
-| `teams_chats` | Recent chats (1:1, group, meeting) with handle, type, last message and `[unread]`; filter by name |
-| `teams_search` | Keyword search over chat and channel messages, each result with its message handle |
+| `teams_chats` | Recent chats (defaults to `1:1`, excludes hidden; supports `type`, `includeHidden`, `maxMembers`, `query`) with handle, type, last message and `[unread]` |
+| `teams_search` | Keyword search over chat and channel messages (filterable by `type`, `from`, `after`, `before`), each result with its message handle |
 | `teams_read` | Latest messages of a chat or channel, or the messages before and after a given message (channel messages are read inside their thread) |
 | `teams_send` | Send a message to a chat. Prefixed with 🤖 unless `belikehuman` is true. `text` and `message` are aliases; passing both is an error |
 | `teams_chat_mode` | `start` / `wait` / `reply` / `stop` on the user's behalf. Same 🤖 prefix and `text`/`message` rules as `teams_send` |
