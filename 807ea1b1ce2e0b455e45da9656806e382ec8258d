@@ -1,0 +1,25 @@
+README.md
+  s_b8f2002f1e1e8c::t_81aed97e6b36f5 54-55
+src/graph.js
+  s_b8f2002f1e1e8c::t_fa16e57d0add20 1-2,27-29,33-40
+src/server.js
+  s_b8f2002f1e1e8c::t_366666be7e1b7f 9-25,61,63,66-67,70-75,84,87-90,95-101,126-128,131
+src/teams.js
+  s_b8f2002f1e1e8c::t_8bbf6501749a48 7,9,95-96,98-105,191,203,207-209,211,214-217,229,386-394,397,421-448,450-516,518
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "807ea1b1ce2e0b455e45da9656806e382ec8258d",
+  "prompts": {},
+  "sessions": {
+    "s_b8f2002f1e1e8c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_319165a34ffeAWFwfPPCyCaRdD",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "antoniose <antoniose@ext.inditex.com>"
+    }
+  }
+}
