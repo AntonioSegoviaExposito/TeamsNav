@@ -1,0 +1,19 @@
+src/graph.js
+  s_b8f2002f1e1e8c::t_663b8fefb12364 49,57-66,77,92,99-103,105,108-114,116-128,130-139,141,150-152,160,164,171
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.6",
+  "base_commit_sha": "bb134ab83842e285719c4781b2d62f3445ab1abf",
+  "prompts": {},
+  "sessions": {
+    "s_b8f2002f1e1e8c": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_319165a34ffeAWFwfPPCyCaRdD",
+        "model": "gpt-6.1-sol"
+      },
+      "human_author": "antoniose <antoniose@ext.inditex.com>"
+    }
+  }
+}
