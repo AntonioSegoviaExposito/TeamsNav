@@ -46,6 +46,7 @@ const scopeParam = (scopes) => [...scopes.map(s => `https://graph.microsoft.com/
 let auth; // { refresh_token, tokens: { [scopes]: { access_token, expires_at } } }
 let login; // pending device-code sign-in: { message, expiresAt }
 let loginFailure;
+const rejected = new Set(); // access tokens that already returned 401
 const inflight = new Map();
 
 async function oauth(endpoint, params) {
@@ -53,9 +54,16 @@ async function oauth(endpoint, params) {
   return res.json();
 }
 
-async function storeToken(res, scopes) {
-  auth.refresh_token = res.refresh_token ?? auth.refresh_token;
-  auth.tokens[scopes.join(' ')] = { access_token: res.access_token, expires_at: Date.now() + (res.expires_in - 60) * 1000 };
+async function storeToken(res, scopes, { reset = false } = {}) {
+  const disk = reset ? { tokens: {} } : await load('token.json', { tokens: {} });
+  auth = {
+    refresh_token: res.refresh_token ?? auth?.refresh_token ?? disk.refresh_token,
+    tokens: {
+      ...(reset ? {} : disk.tokens),
+      ...(reset ? {} : auth?.tokens),
+      [scopes.join(' ')]: { access_token: res.access_token, expires_at: Date.now() + (res.expires_in - 60) * 1000 },
+    },
+  };
   await save('token.json', auth);
   return res.access_token;
 }
@@ -66,8 +74,7 @@ async function pollLogin(dc, current) {
       await sleep(dc.interval * 1000);
       const res = await oauth('token', { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: dc.device_code });
       if (res.access_token) {
-        auth.tokens = {};
-        await storeToken(res, CHAT_SCOPES);
+        await storeToken(res, CHAT_SCOPES, { reset: true });
         break;
       }
       if (res.error === 'slow_down') await sleep(5000);
@@ -82,31 +89,56 @@ async function pollLogin(dc, current) {
   if (login === current) login = null;
 }
 
-async function signInRequired() {
+async function signInRequired(refreshError) {
   if (!login) {
     const dc = await oauth('devicecode', { scope: scopeParam(CHAT_SCOPES) });
     if (!dc.device_code) throw new Error(`Microsoft sign-in could not start: ${dc.error_description ?? dc.error}`);
     login = { message: dc.message, expiresAt: Date.now() + dc.expires_in * 1000 };
     pollLogin(dc, login);
   }
-  const previous = loginFailure ? ` (previous attempt failed: ${loginFailure})` : '';
+  const detail = loginFailure
+    ? ` (previous attempt failed: ${loginFailure})`
+    : refreshError
+      ? ` (refresh failed: ${refreshError})`
+      : '';
   loginFailure = null;
-  return Object.assign(new Error(`Microsoft sign-in required${previous}. Ask the user to do this: ${login.message} Then call the tool again.`), { code: 'signin' });
+  return Object.assign(new Error(`Microsoft sign-in required${detail}. Ask the user to do this: ${login.message} Then call the tool again.`), { code: 'signin' });
 }
 
+const oauthError = (res) => res.error_description?.split('\r\n')[0] ?? res.error;
+
+const validCached = (store, key) => {
+  const entry = store?.tokens?.[key];
+  return entry?.expires_at > Date.now() && !rejected.has(entry.access_token) ? entry.access_token : null;
+};
+
 async function getToken(scopes) {
-  auth ??= await load('token.json', { tokens: {} });
-  const cached = auth.tokens[scopes.join(' ')];
-  if (cached?.expires_at > Date.now()) return cached.access_token;
-  if (auth.refresh_token) {
-    const res = await oauth('token', { grant_type: 'refresh_token', refresh_token: auth.refresh_token, scope: scopeParam(scopes) });
+  const key = scopes.join(' ');
+  const mem = validCached(auth, key);
+  if (mem) return mem;
+  // Reload from disk so tokens refreshed or signed in by another MCP process are picked up.
+  auth = await load('token.json', { tokens: {} });
+  const fromDisk = validCached(auth, key);
+  if (fromDisk) return fromDisk;
+
+  let refreshError;
+  let tried;
+  for (let attempt = 0; attempt < 2 && auth.refresh_token && auth.refresh_token !== tried; attempt++) {
+    tried = auth.refresh_token;
+    const res = await oauth('token', { grant_type: 'refresh_token', refresh_token: tried, scope: scopeParam(scopes) });
     if (res.access_token) return storeToken(res, scopes);
-    if (scopes !== CHAT_SCOPES) {
-      await accessToken(CHAT_SCOPES); // throws the sign-in prompt if the session itself expired
-      throw Object.assign(new Error(`channel messages are not available for this account (${res.error_description?.split('\r\n')[0] ?? res.error})`), { code: 'nochannels' });
-    }
+    refreshError = oauthError(res);
+    // Another process may have rotated the refresh token or signed in while this request was in flight.
+    auth = await load('token.json', { tokens: {} });
+    const rotated = validCached(auth, key);
+    if (rotated) return rotated;
   }
-  throw await signInRequired();
+
+  if (refreshError && scopes !== CHAT_SCOPES) {
+    await accessToken(CHAT_SCOPES); // throws the sign-in prompt if the session itself expired
+    throw Object.assign(new Error(`channel messages are not available for this account (${refreshError})`), { code: 'nochannels' });
+  }
+  throw await signInRequired(refreshError);
 }
 
 export function accessToken(scopes = CHAT_SCOPES) {
@@ -115,8 +147,9 @@ export function accessToken(scopes = CHAT_SCOPES) {
   return inflight.get(key);
 }
 
-export function forgetToken(scopes) {
-  if (auth) delete auth.tokens[scopes.join(' ')];
+export function forgetToken(scopes, badToken) {
+  if (badToken) rejected.add(badToken);
+  if (auth?.tokens) delete auth.tokens[scopes.join(' ')];
 }
 
 // ---- Graph REST
@@ -124,17 +157,18 @@ export function forgetToken(scopes) {
 export async function graph(path, { method = 'GET', body, scopes = CHAT_SCOPES } = {}) {
   const url = path.startsWith('https://') ? path : GRAPH + path;
   for (let attempt = 0; ; attempt++) {
+    const token = await accessToken(scopes);
     const res = await fetch(url, {
       method,
       body: body && JSON.stringify(body),
-      headers: { Authorization: `Bearer ${await accessToken(scopes)}`, ...(body && { 'Content-Type': 'application/json' }) },
+      headers: { Authorization: `Bearer ${token}`, ...(body && { 'Content-Type': 'application/json' }) },
     });
     if (attempt < 3 && (res.status === 429 || res.status === 503)) {
       await sleep(Number(res.headers.get('retry-after') || 2) * 1000);
       continue;
     }
     if (attempt === 0 && res.status === 401) {
-      forgetToken(scopes);
+      forgetToken(scopes, token);
       continue;
     }
     const data = res.status === 204 ? null : await res.json().catch(() => null);
