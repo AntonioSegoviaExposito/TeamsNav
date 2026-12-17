@@ -42,6 +42,7 @@ describe('TeamsNav attachments', () => {
   before(async () => {
     globalThis.fetch = async (url, init) => fetchHandler(String(url), init);
     workDir = await mkdtemp(join(tmpdir(), 'teams-nav-test-'));
+    process.env.TEAMS_NAV_DOWNLOAD_DIR = workDir; // custom `dest` values must live inside the download root
     await seedTokens();
   });
 

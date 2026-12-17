@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { sleep } from './graph.js';
-import { around, channelPosts, downloadMessageAttachments, latest, listChats, me, resolveTarget, search, send, since } from './teams.js';
+import { around, channelPosts, downloadMessageAttachments, latest, listChats, me, newDownloadBudget, resolveTarget, search, send, since } from './teams.js';
 
 const pad = (n) => String(n).padStart(2, '0');
 const dateOnly = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -62,11 +62,12 @@ function line(handle, m, myId, { full = false, mark = '', downloads } = {}) {
 
 async function fetchDownloadsFor(conv, messages) {
   const map = new Map();
+  const budget = newDownloadBudget(); // one allowance for the whole read, not per message
   for (const m of messages) {
     const mayHave = m.attachments ? m.attachments.length > 0 : (m.files?.length > 0 || m.text.includes('[image]'));
     if (!mayHave) continue;
     try {
-      const res = await downloadMessageAttachments(conv, m);
+      const res = await downloadMessageAttachments(conv, m, { budget });
       if (res.length) map.set(m.id, res);
     } catch (e) {
       map.set(m.id, [{ index: 1, kind: 'file', name: 'attachments', error: e.message }]);
@@ -194,13 +195,13 @@ tool(
       'Download files, videos, or inline images attached to a Teams message to local files and return their paths.',
       '- target: message handle (<handle>/<messageId>, from teams_read or teams_search).',
       '- index: 1-based attachment number shown in teams_read (e.g. #1). Omit to download all attachments of the message.',
-      '- dest: optional local file path (for a single attachment) or directory path. Defaults to the TeamsNav cache folder.',
+      '- dest: optional file path (for a single attachment) or directory path inside the download folder (TEAMS_NAV_DOWNLOAD_DIR, default ~/Downloads/TeamsNav); relative paths are relative to it, anything outside is refused and existing files are never overwritten. Defaults to the TeamsNav cache folder.',
       'OneDrive/SharePoint file and video attachments require Files.Read.All permission; inline images use existing chat/channel permissions.',
     ].join('\n'),
     inputSchema: {
       target: z.string().min(1).describe('Message handle (C…/id or K…/id).'),
       index: z.number().int().min(1).optional().describe('1-based attachment index (#1, #2, …). Omit to download all attachments of the message.'),
-      dest: z.string().min(1).optional().describe('Optional destination file or directory path. Defaults to the TeamsNav cache folder.'),
+      dest: z.string().min(1).optional().describe('Optional destination file or directory path inside the download folder; must not exist yet for a file. Defaults to the TeamsNav cache folder.'),
     },
   },
   async ({ target, index, dest }) => {

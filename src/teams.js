@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
-import { readdir, stat } from 'fs/promises';
-import { extname, join, sep } from 'path';
+import { mkdir, readdir, realpath, stat } from 'fs/promises';
+import { homedir } from 'os';
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { CACHE, CHANNEL_SCOPES, CHAT_SCOPES, FILE_SCOPES, accessToken, graph, graphDownload, load, save } from './graph.js';
 
 const PAGE_CAP = 20; // Graph pages (up to 50 messages each) fetched by a single read
@@ -433,6 +434,43 @@ export function safeFilename(name, fallback = 'attachment') {
   return base.slice(0, 120 - keep.length) + keep;
 }
 
+// Where `dest` of teams_download may point: a user-chosen folder, never anywhere else on disk.
+export const downloadRoot = () => resolve(process.env.TEAMS_NAV_DOWNLOAD_DIR || join(homedir(), 'Downloads', 'TeamsNav'));
+
+const allowExternalUrls = () => /^(1|true|yes)$/i.test(process.env.TEAMS_NAV_ALLOW_EXTERNAL_URLS ?? '');
+
+// Attachments fetched over the network by one tool call (files already in the cache are free).
+export function newDownloadBudget() {
+  const limit = Number.parseInt(process.env.TEAMS_NAV_MAX_ATTACHMENTS, 10);
+  const max = limit > 0 ? limit : 10;
+  return { max, remaining: max };
+}
+
+const isInside = (root, path) => {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+};
+
+// Resolves `file` against the download root and rejects anything that ends up outside it, symlinks included.
+async function confine(file) {
+  const root = downloadRoot();
+  const path = resolve(root, file);
+  const outside = () => new Error(`dest must be inside the download folder ${root} (set TEAMS_NAV_DOWNLOAD_DIR to change it)`);
+  if (!isInside(root, path)) throw outside();
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const realRoot = await realpath(root);
+  let probe = path; // nearest existing ancestor: that is what the OS will actually follow
+  for (;;) {
+    try {
+      if (!isInside(realRoot, await realpath(probe))) throw outside();
+      return path;
+    } catch (e) {
+      if (e.code !== 'ENOENT' || dirname(probe) === probe) throw e;
+      probe = dirname(probe);
+    }
+  }
+}
+
 const attachmentDir = (conv, messageId) => {
   const key = conv.key ?? `${conv.channelId ?? conv.id}|${messageId}`;
   return join(CACHE, 'attachments', createHash('sha1').update(`${key}|${messageId}`).digest('hex').slice(0, 16));
@@ -474,12 +512,12 @@ async function fetchMessage(conv, messageId) {
 
 async function resolveDest(dest, multi, defaultDir, index, filename) {
   if (!dest) return join(defaultDir, `${index}-${filename}`);
-  if (multi || dest.endsWith('/') || dest.endsWith(sep)) return join(dest, `${index}-${filename}`);
-  const existing = await stat(dest).catch(() => null);
-  return existing?.isDirectory() ? join(dest, `${index}-${filename}`) : dest;
+  const target = resolve(downloadRoot(), dest);
+  const isDir = multi || dest.endsWith('/') || dest.endsWith(sep) || (await stat(target).catch(() => null))?.isDirectory();
+  return confine(isDir ? join(target, `${index}-${filename}`) : target);
 }
 
-async function downloadOne(conv, messageId, att, index, { dest, multi = false } = {}) {
+async function downloadOne(conv, messageId, att, index, { dest, multi = false, budget = newDownloadBudget() } = {}) {
   const defaultDir = attachmentDir(conv, messageId);
   const initialName = safeFilename(att.name, `${att.kind}-${index}`);
   if (!dest) {
@@ -489,6 +527,16 @@ async function downloadOne(conv, messageId, att, index, { dest, multi = false } 
     }
   }
 
+  if (dest) await resolveDest(dest, multi, defaultDir, index, initialName); // reject a bad dest before any download
+  if (att.source === 'url' && !allowExternalUrls()) {
+    throw new Error(`refusing to download from ${new URL(att.url).hostname}: only Microsoft Graph, SharePoint and OneDrive links are fetched (set TEAMS_NAV_ALLOW_EXTERNAL_URLS=1 to allow other hosts)`);
+  }
+  if (budget.remaining <= 0) {
+    throw new Error(`not downloaded: limit of ${budget.max} attachments per call reached (TEAMS_NAV_MAX_ATTACHMENTS); use teams_download for the rest`);
+  }
+  budget.remaining--;
+  const exclusive = !!dest;
+
   if (att.source === 'share') {
     const encoded = encodeShareUrl(att.url);
     const item = await graph(`/shares/${encoded}/driveItem`, { scopes: FILE_SCOPES });
@@ -497,8 +545,8 @@ async function downloadOne(conv, messageId, att, index, { dest, multi = false } 
     const file = await resolveDest(dest, multi, defaultDir, index, finalName);
     const dlUrl = item['@microsoft.graph.downloadUrl'];
     const res = dlUrl
-      ? await graphDownload(dlUrl, file, { auth: false })
-      : await graphDownload(`/shares/${encoded}/driveItem/content`, file, { scopes: FILE_SCOPES });
+      ? await graphDownload(dlUrl, file, { auth: false, exclusive })
+      : await graphDownload(`/shares/${encoded}/driveItem/content`, file, { scopes: FILE_SCOPES, exclusive });
     return {
       index,
       name: item.name || att.name,
@@ -517,22 +565,19 @@ async function downloadOne(conv, messageId, att, index, { dest, multi = false } 
 
   if (att.source === 'hosted') {
     const scopes = att.url.includes('/teams/') ? CHANNEL_SCOPES : CHAT_SCOPES;
-    const destIsDir = dest ? (multi || dest.endsWith('/') || dest.endsWith(sep) || !!(await stat(dest).catch(() => null))?.isDirectory()) : false;
     const res = await graphDownload(att.url, (ct) => {
       const ext = extname(initialName) ? '' : (MIME_EXT[ct.toLowerCase()] ?? '');
-      const name = initialName + ext;
-      if (!dest) return join(defaultDir, `${index}-${name}`);
-      return destIsDir ? join(dest, `${index}-${name}`) : dest;
-    }, { scopes, auth: true });
+      return resolveDest(dest, multi, defaultDir, index, initialName + ext);
+    }, { scopes, auth: true, exclusive });
     return { index, name: att.name, kind: attachmentKind(res.path, res.contentType), path: res.path, size: res.size, contentType: res.contentType, cached: false };
   }
 
   const file = await pickDest(att.contentType ?? '');
-  const res = await graphDownload(att.url, file, { auth: false });
+  const res = await graphDownload(att.url, file, { auth: false, exclusive });
   return { index, name: att.name, kind: attachmentKind(att.name, res.contentType), path: res.path, size: res.size, contentType: res.contentType, cached: false };
 }
 
-export async function downloadMessageAttachments(conv, message, { index, dest } = {}) {
+export async function downloadMessageAttachments(conv, message, { index, dest, budget = newDownloadBudget() } = {}) {
   let msg = typeof message === 'string' ? null : message;
   const messageId = typeof message === 'string' ? message : message.id;
   if (!msg && conv.key) {
@@ -549,13 +594,13 @@ export async function downloadMessageAttachments(conv, message, { index, dest } 
     if (index < 1 || index > list.length) {
       throw new Error(`attachment #${index} does not exist (message ${messageId} has ${list.length} attachment${list.length === 1 ? '' : 's'})`);
     }
-    return [await downloadOne(conv, messageId, list[index - 1], index, { dest, multi: false })];
+    return [await downloadOne(conv, messageId, list[index - 1], index, { dest, multi: false, budget })];
   }
   const multi = list.length > 1;
   const results = [];
   for (let i = 0; i < list.length; i++) {
     try {
-      results.push(await downloadOne(conv, messageId, list[i], i + 1, { dest, multi }));
+      results.push(await downloadOne(conv, messageId, list[i], i + 1, { dest, multi, budget }));
     } catch (e) {
       results.push({ index: i + 1, name: list[i].name, kind: list[i].kind, error: e.message });
     }
