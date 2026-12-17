@@ -414,9 +414,18 @@ export async function since(conv, iso) {
   return hist.messages.filter(m => time(m.at) > time(iso));
 }
 
+// The latest `count` posts of a channel, oldest first. Graph serves 50 per page, so follow the next links;
+// `more` tells whether older posts exist that were not returned.
 export async function channelPosts(channel, count) {
-  const { value } = await graph(`/teams/${channel.teamId}/channels/${enc(channel.channelId)}/messages?$top=${Math.min(count, 50)}`, { scopes: CHANNEL_SCOPES });
-  return value.map(normalize).filter(Boolean).sort(byTime).slice(-count);
+  const opts = { scopes: CHANNEL_SCOPES };
+  const posts = [];
+  let url = `/teams/${channel.teamId}/channels/${enc(channel.channelId)}/messages?$top=${Math.min(count, 50)}`;
+  for (let page = 0; url && posts.length < count && page < PAGE_CAP; page++) {
+    const { value, '@odata.nextLink': next } = await graph(url, opts);
+    posts.push(...value.map(normalize).filter(Boolean));
+    url = next;
+  }
+  return { posts: posts.sort(byTime).slice(-count), more: !!url || posts.length > count };
 }
 
 // ---- Attachments: download SharePoint/OneDrive files & videos and inline hostedContents to local disk.
