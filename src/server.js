@@ -3,7 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { sleep } from './graph.js';
-import { around, channelPosts, latest, listChats, me, resolveTarget, search, send, since } from './teams.js';
+import { around, channelPosts, downloadMessageAttachments, latest, listChats, me, resolveTarget, search, send, since } from './teams.js';
 
 const pad = (n) => String(n).padStart(2, '0');
 const dateOnly = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -26,21 +26,59 @@ const relative = (iso, now = Date.now()) => {
 };
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}…` : text);
 const MAX_TEXT = 600;
+const formatSize = (bytes) => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 ** 3) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+};
+
+function attachmentTags(m) {
+  const tags = [];
+  if (m.attachments?.length) {
+    m.attachments.forEach((a, i) => tags.push(`#${i + 1} ${a.kind}: ${a.name}`));
+  }
+  if (m.files?.length) tags.push(...m.files);
+  return tags;
+}
 
 // "<handle>/<id>  <date>  <sender>: <text>"; continuation lines indented.
-function line(handle, m, myId, { full = false, mark = '' } = {}) {
+function line(handle, m, myId, { full = false, mark = '', downloads } = {}) {
   let text = m.text;
   if (m.quote) text = `(re ${m.quote.id ? `${handle}/${m.quote.id} ` : ''}${m.quote.from}: "${clip(m.quote.text.replace(/\n/g, ' '), 60)}") ${text}`;
-  if (m.files.length) text = `${text} [${m.files.join(', ')}]`.trim();
   if (!full && text.length > MAX_TEXT) text = `${text.slice(0, MAX_TEXT)}… [+${text.length - MAX_TEXT} chars]`;
+  const tags = attachmentTags(m);
+  if (tags.length) text = `${text} [${tags.join(', ')}]`.trim();
   const who = m.fromId && m.fromId === myId ? `${m.from} (me)` : m.from;
-  return `${mark}${handle}/${m.id}  ${when(m.at)}  ${who}: ${text.replace(/\n/g, '\n    ')}`;
+  let out = `${mark}${handle}/${m.id}  ${when(m.at)}  ${who}: ${text.replace(/\n/g, '\n    ')}`;
+  if (downloads?.length) {
+    const dlLines = downloads.map(d => (d.error
+      ? `    ↳ #${d.index} ${d.kind}: ${d.name} -> ERR ${d.error}`
+      : `    ↳ #${d.index} ${d.kind}: ${d.name} -> ${d.path} (${formatSize(d.size)}${d.contentType ? `, ${d.contentType}` : ''})`));
+    out += `\n${dlLines.join('\n')}`;
+  }
+  return out;
+}
+
+async function fetchDownloadsFor(conv, messages) {
+  const map = new Map();
+  for (const m of messages) {
+    const mayHave = m.attachments ? m.attachments.length > 0 : (m.files?.length > 0 || m.text.includes('[image]'));
+    if (!mayHave) continue;
+    try {
+      const res = await downloadMessageAttachments(conv, m);
+      if (res.length) map.set(m.id, res);
+    } catch (e) {
+      map.set(m.id, [{ index: 1, kind: 'file', name: 'attachments', error: e.message }]);
+    }
+  }
+  return map;
 }
 
 const server = new McpServer(
   { name: 'teams-nav', version: '1.0.0' },
   {
-    instructions: 'Microsoft Teams through Microsoft Graph, acting as the signed-in user. Chats have handles like Cab12x, channels like Kab12x, and a message is <handle>/<messageId>. Typical flow: find with teams_search or teams_chats, read the conversation around a message with teams_read, write with teams_send or teams_chat_mode. Both prefix the message with 🤖 unless belikehuman is true, and accept the body as text or message, not both. On first use a tool returns a Microsoft sign-in code: show it to the user and call the tool again once they finish.',
+    instructions: 'Microsoft Teams through Microsoft Graph, acting as the signed-in user. Chats have handles like Cab12x, channels like Kab12x, and a message is <handle>/<messageId>. Typical flow: find with teams_search or teams_chats, read the conversation around a message with teams_read (pass downloadAttachments: true to also fetch attached files/videos/images, or use teams_download for a specific message), write with teams_send or teams_chat_mode. Both prefix the message with 🤖 unless belikehuman is true, and accept the body as text or message, not both. On first use a tool returns a Microsoft sign-in code: show it to the user and call the tool again once they finish.',
   },
 );
 
@@ -112,15 +150,16 @@ tool(
       '- target = chat handle (C…), chat name or raw chat id: its latest `before` messages (default 20).',
       '- target = message handle (C…/id or K…/id, from teams_search or a previous read): `before` messages before it (default 10), the message itself marked with » and shown in full, and `after` messages after it (default 10). Channel messages are read inside their thread (root post + replies).',
       '- target = channel handle (K…): its latest posts; open a post with its handle to read the thread.',
-      'Lines are "<handle>/<id>  <date time>  <sender>: <text>". Any line handle is a valid new target: e.g. the first line with after 0 scrolls back. Messages longer than 600 characters are cut, except the target. "(re …)" is a quoted reply and "(me)" the signed-in user.',
+      'Lines are "<handle>/<id>  <date time>  <sender>: <text>". Any line handle is a valid new target: e.g. the first line with after 0 scrolls back. Messages longer than 600 characters are cut, except the target. "(re …)" is a quoted reply and "(me)" the signed-in user. Attachments appear as "[#1 video: demo.mp4, #2 file: spec.pdf]"; pass `downloadAttachments: true` to download them to local files, or use `teams_download` on a single message handle.',
     ].join('\n'),
     inputSchema: {
       target: z.string().min(1).describe('Chat handle, message handle, channel handle, chat name or raw chat id.'),
       before: z.number().int().min(0).max(100).optional().describe('Messages before the target message (default 10), or latest messages for a chat or channel (default 20).'),
       after: z.number().int().min(0).max(100).optional().describe('Messages after the target message (default 10).'),
+      downloadAttachments: z.boolean().optional().describe('Download attached files, videos and inline images of the returned messages to local files and show their paths (default false).'),
     },
   },
-  async ({ target, before, after = 10 }) => {
+  async ({ target, before, after = 10, downloadAttachments = false }) => {
     const conv = await resolveTarget(target);
     const { id: myId } = await me();
     const now = Date.now();
@@ -128,19 +167,52 @@ tool(
     const head = `${baseHead}  ·  now ${when(now)}`;
     if (conv.kind === 'channel') {
       const posts = await channelPosts(conv, before ?? 20);
-      return [`${baseHead}  ·  latest ${posts.length} posts  ·  now ${when(now)}`, '', ...posts.map(m => line(conv.handle, m, myId))].join('\n');
+      const dls = downloadAttachments ? await fetchDownloadsFor(conv, posts) : new Map();
+      return [`${baseHead}  ·  latest ${posts.length} posts  ·  now ${when(now)}`, '', ...posts.map(m => line(conv.handle, m, myId, { downloads: dls.get(m.id) }))].join('\n');
     }
     if (!conv.messageId) {
       const { messages, older } = await latest(conv, before ?? 20);
-      const lines = messages.map(m => line(conv.handle, m, myId));
+      const dls = downloadAttachments ? await fetchDownloadsFor(conv, messages) : new Map();
+      const lines = messages.map(m => line(conv.handle, m, myId, { downloads: dls.get(m.id) }));
       if (older && messages.length) lines.unshift(`… older messages: target "${conv.handle}/${messages[0].id}" with after 0`);
       return [head, '', ...(lines.length ? lines : ['No messages.'])].join('\n');
     }
     const { messages, older, newer } = await around(conv, conv.messageId, before ?? 10, after);
-    const lines = messages.map(m => line(conv.handle, m, myId, m.id === conv.messageId ? { full: true, mark: '» ' } : { mark: '  ' }));
+    const dls = downloadAttachments ? await fetchDownloadsFor(conv, messages) : new Map();
+    const lines = messages.map(m => line(conv.handle, m, myId, { ...(m.id === conv.messageId ? { full: true, mark: '» ' } : { mark: '  ' }), downloads: dls.get(m.id) }));
     if (older) lines.unshift(`… older messages: target "${conv.handle}/${messages[0].id}" with after 0`);
     if (newer) lines.push(`… newer messages: target "${conv.handle}/${messages.at(-1).id}" with before 0`);
     return [head, '', ...lines].join('\n');
+  },
+);
+
+tool(
+  'teams_download',
+  {
+    title: 'Download Teams message attachments',
+    description: [
+      'Download files, videos, or inline images attached to a Teams message to local files and return their paths.',
+      '- target: message handle (<handle>/<messageId>, from teams_read or teams_search).',
+      '- index: 1-based attachment number shown in teams_read (e.g. #1). Omit to download all attachments of the message.',
+      '- dest: optional local file path (for a single attachment) or directory path. Defaults to the TeamsNav cache folder.',
+      'OneDrive/SharePoint file and video attachments require Files.Read.All permission; inline images use existing chat/channel permissions.',
+    ].join('\n'),
+    inputSchema: {
+      target: z.string().min(1).describe('Message handle (C…/id or K…/id).'),
+      index: z.number().int().min(1).optional().describe('1-based attachment index (#1, #2, …). Omit to download all attachments of the message.'),
+      dest: z.string().min(1).optional().describe('Optional destination file or directory path. Defaults to the TeamsNav cache folder.'),
+    },
+  },
+  async ({ target, index, dest }) => {
+    const conv = await resolveTarget(target);
+    if (!conv.messageId) throw new Error('target must be a message handle (<handle>/<messageId>)');
+    const results = await downloadMessageAttachments(conv, conv.messageId, { index, dest });
+    const head = `ATTACHMENTS ${conv.handle}/${conv.messageId}  ·  ${conv.title}`;
+    if (!results.length) return `${head}\n\nNo downloadable attachments.`;
+    const rows = results.map(r => (r.error
+      ? `#${r.index}  ${r.kind}  ${r.name}  ERR ${r.error}`
+      : `#${r.index}  ${r.kind}  ${r.name}  ${formatSize(r.size)}${r.contentType ? `  ${r.contentType}` : ''}  ${r.path}${r.cached ? '  [cached]' : ''}`));
+    return [head, '', ...rows].join('\n');
   },
 );
 

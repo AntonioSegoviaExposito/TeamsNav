@@ -1,7 +1,10 @@
 import { createHash, randomBytes } from 'crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'fs/promises';
+import { createWriteStream } from 'fs';
+import { mkdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
+import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 
 const TENANT = process.env.TENANT || 'organizations';
 const CLIENT_ID = process.env.CLIENT_ID || '14d82eec-204b-4c2f-b7e8-296a70dab67e'; // Microsoft Graph Command Line Tools
@@ -13,6 +16,7 @@ export const CACHE = join(tmpdir(), 'teams-nav', createHash('sha256').update(`${
 
 export const CHAT_SCOPES = ['Chat.ReadWrite', 'User.Read'];
 export const CHANNEL_SCOPES = [...CHAT_SCOPES, 'ChannelMessage.Read.All', 'Team.ReadBasic.All', 'Channel.ReadBasic.All'];
+export const FILE_SCOPES = [...CHAT_SCOPES, 'Files.Read.All'];
 
 export const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
@@ -44,8 +48,8 @@ export async function save(name, data) {
 
 const scopeParam = (scopes) => [...scopes.map(s => `https://graph.microsoft.com/${s}`), 'offline_access'].join(' ');
 let auth; // { refresh_token, tokens: { [scopes]: { access_token, expires_at } } }
-let login; // pending device-code sign-in: { message, expiresAt }
-let loginFailure;
+const logins = new Map(); // scopeKey -> pending device-code sign-in: { message, expiresAt }
+const loginFailures = new Map();
 const rejected = new Set(); // access tokens that already returned 401
 const inflight = new Map();
 
@@ -68,41 +72,45 @@ async function storeToken(res, scopes, { reset = false } = {}) {
   return res.access_token;
 }
 
-async function pollLogin(dc, current) {
+async function pollLogin(dc, current, scopes, key) {
   try {
     while (Date.now() < current.expiresAt) {
       await sleep(dc.interval * 1000);
       const res = await oauth('token', { grant_type: 'urn:ietf:params:oauth:grant-type:device_code', device_code: dc.device_code });
       if (res.access_token) {
-        await storeToken(res, CHAT_SCOPES, { reset: true });
+        await storeToken(res, scopes, { reset: scopes === CHAT_SCOPES });
         break;
       }
       if (res.error === 'slow_down') await sleep(5000);
       else if (res.error !== 'authorization_pending') {
-        loginFailure = res.error_description?.split('\r\n')[0] ?? res.error;
+        loginFailures.set(key, res.error_description?.split('\r\n')[0] ?? res.error);
         break;
       }
     }
   } catch (e) {
-    loginFailure = e.message;
+    loginFailures.set(key, e.message);
   }
-  if (login === current) login = null;
+  if (logins.get(key) === current) logins.delete(key);
 }
 
-async function signInRequired(refreshError) {
-  if (!login) {
-    const dc = await oauth('devicecode', { scope: scopeParam(CHAT_SCOPES) });
+async function signInRequired(refreshError, scopes = CHAT_SCOPES) {
+  const key = scopes.join(' ');
+  let current = logins.get(key);
+  if (!current) {
+    const dc = await oauth('devicecode', { scope: scopeParam(scopes) });
     if (!dc.device_code) throw new Error(`Microsoft sign-in could not start: ${dc.error_description ?? dc.error}`);
-    login = { message: dc.message, expiresAt: Date.now() + dc.expires_in * 1000 };
-    pollLogin(dc, login);
+    current = { message: dc.message, expiresAt: Date.now() + dc.expires_in * 1000 };
+    logins.set(key, current);
+    pollLogin(dc, current, scopes, key);
   }
-  const detail = loginFailure
-    ? ` (previous attempt failed: ${loginFailure})`
+  const failure = loginFailures.get(key);
+  loginFailures.delete(key);
+  const detail = failure
+    ? ` (previous attempt failed: ${failure})`
     : refreshError
       ? ` (refresh failed: ${refreshError})`
       : '';
-  loginFailure = null;
-  return Object.assign(new Error(`Microsoft sign-in required${detail}. Ask the user to do this: ${login.message} Then call the tool again.`), { code: 'signin' });
+  return Object.assign(new Error(`Microsoft sign-in required${detail}. Ask the user to do this: ${current.message} Then call the tool again.`), { code: 'signin' });
 }
 
 const oauthError = (res) => res.error_description?.split('\r\n')[0] ?? res.error;
@@ -136,6 +144,12 @@ async function getToken(scopes) {
 
   if (refreshError && scopes !== CHAT_SCOPES) {
     await accessToken(CHAT_SCOPES); // throws the sign-in prompt if the session itself expired
+    if (scopes === FILE_SCOPES || scopes.includes('Files.Read.All')) {
+      if (/AADSTS65001|consent_required|interaction_required/i.test(refreshError)) {
+        throw await signInRequired(refreshError, scopes);
+      }
+      throw Object.assign(new Error(`file/video attachments are not available for this account (${refreshError}); requires Files.Read.All permission`), { code: 'nofiles' });
+    }
     throw Object.assign(new Error(`channel messages are not available for this account (${refreshError})`), { code: 'nochannels' });
   }
   throw await signInRequired(refreshError);
@@ -175,5 +189,44 @@ export async function graph(path, { method = 'GET', body, scopes = CHAT_SCOPES }
     if (res.ok) return data;
     const message = data?.error?.message ?? res.statusText;
     throw Object.assign(new Error(`Graph ${res.status} on ${method} ${url.split('?')[0].replace(GRAPH, '')}: ${message}`), { status: res.status, graphMessage: message });
+  }
+}
+
+export async function graphDownload(path, dest, { scopes = CHAT_SCOPES, auth: useAuth = true } = {}) {
+  const url = path.startsWith('https://') ? path : GRAPH + path;
+  let refreshed = false;
+  for (let attempt = 0; ; attempt++) {
+    const token = useAuth ? await accessToken(scopes) : null;
+    const res = await fetch(url, { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+    if (attempt < 3 && (res.status === 429 || res.status === 503)) {
+      await res.body?.cancel?.().catch(() => {});
+      await sleep(Number(res.headers.get('retry-after') || 2) * 1000);
+      continue;
+    }
+    if (useAuth && !refreshed && res.status === 401) {
+      refreshed = true;
+      await res.body?.cancel?.().catch(() => {});
+      forgetToken(scopes, token);
+      continue;
+    }
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      const message = data?.error?.message ?? res.statusText;
+      throw Object.assign(new Error(`Graph ${res.status} on GET ${url.split('?')[0].replace(GRAPH, '')}: ${message}`), { status: res.status, graphMessage: message });
+    }
+    const contentType = res.headers.get('content-type')?.split(';')[0].trim() || 'application/octet-stream';
+    const file = typeof dest === 'function' ? dest(contentType) : dest;
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${++tmpSeq}.${randomBytes(4).toString('hex')}.tmp`;
+    try {
+      if (res.body) await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp, { mode: 0o600 }));
+      else await writeFile(tmp, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
+      await rename(tmp, file);
+    } catch (e) {
+      await unlink(tmp).catch(() => {});
+      throw e;
+    }
+    const { size } = await stat(file);
+    return { path: file, size, contentType };
   }
 }

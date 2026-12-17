@@ -44,8 +44,9 @@ The first tool call returns a Microsoft device-code message (URL + code). The ag
 
 | Permission | Used for |
 |------------|----------|
-| `Chat.ReadWrite`, `User.Read` | Chats: list, read, search, send, chat mode |
+| `Chat.ReadWrite`, `User.Read` | Chats: list, read, search, send, chat mode, inline images |
 | `ChannelMessage.Read.All`, `Team.ReadBasic.All`, `Channel.ReadBasic.All` | Channel posts in search results and their threads (optional: without them, channel messages are reported as unavailable) |
+| `Files.Read.All` | Downloading attached OneDrive/SharePoint files and videos (optional: requested on demand when downloading) |
 
 ## Tools
 
@@ -53,7 +54,8 @@ The first tool call returns a Microsoft device-code message (URL + code). The ag
 |------|------|
 | `teams_chats` | Recent chats (defaults to `1:1`, excludes hidden; supports `type`, `includeHidden`, `maxMembers`, `query`) with handle, type, last message and `[unread]` |
 | `teams_search` | Keyword search over chat and channel messages (filterable by `type`, `from`, `after`, `before`), each result with its message handle |
-| `teams_read` | Latest messages of a chat or channel, or the messages before and after a given message (channel messages are read inside their thread) |
+| `teams_read` | Latest messages of a chat or channel, or the messages before and after a given message (channel messages are read inside their thread). Pass `downloadAttachments: true` to also download attached files, videos and inline images |
+| `teams_download` | Download attached files, videos or inline images of a message (`<handle>/<messageId>`) to local files and return their paths |
 | `teams_send` | Send a message to a chat. Prefixed with 🤖 unless `belikehuman` is true. `text` and `message` are aliases; passing both is an error |
 | `teams_chat_mode` | `start` / `wait` / `reply` / `stop` on the user's behalf. Same 🤖 prefix and `text`/`message` rules as `teams_send` |
 
@@ -77,6 +79,7 @@ Everything lives under `<os temp dir>/teams-nav/<hash of tenant + client>/`:
 - `token.json` (mode 600): refresh token and access tokens.
 - `state.json`: handles, chat and channel names.
 - `messages/`: one file per chat or channel thread with the messages already fetched.
+- `attachments/`: downloaded files, videos and inline images, keyed by conversation and message.
 
 A chat's cached history is a contiguous span that grows backwards as older messages are requested. Its newest messages are re-fetched when older than 10 seconds, and right after sending. Deleting the folder only costs a new sign-in. Handles do not change, because they are derived from the Teams ids.
 

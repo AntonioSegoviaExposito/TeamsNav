@@ -1,5 +1,7 @@
 import { createHash } from 'crypto';
-import { CHANNEL_SCOPES, CHAT_SCOPES, accessToken, graph, load, save } from './graph.js';
+import { readdir, stat } from 'fs/promises';
+import { extname, join, sep } from 'path';
+import { CACHE, CHANNEL_SCOPES, CHAT_SCOPES, FILE_SCOPES, accessToken, graph, graphDownload, load, save } from './graph.js';
 
 const PAGE_CAP = 20; // Graph pages (up to 50 messages each) fetched by a single read
 const FRESH_MS = 10_000; // a conversation's newest messages are re-fetched at most this often
@@ -55,23 +57,94 @@ function cardText(content) {
   return out.join('\n').replace(/\r\n?/g, '\n').trim();
 }
 
-// Graph chatMessage -> { id, at, from, fromId, text, quote?, files }. System events and deleted messages -> null.
-function normalize(m) {
+const VIDEO_EXTS = new Set(['.mp4', '.mov', '.mkv', '.webm', '.avi', '.wmv', '.m4v', '.flv', '.3gp', '.mpeg', '.mpg']);
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg', '.heic', '.tiff', '.tif']);
+const AUDIO_EXTS = new Set(['.mp3', '.wav', '.m4a', '.ogg', '.flac', '.aac', '.wma', '.opus']);
+const MIME_EXT = {
+  'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp', 'image/bmp': '.bmp', 'image/svg+xml': '.svg',
+  'video/mp4': '.mp4', 'video/quicktime': '.mov', 'video/webm': '.webm', 'video/x-matroska': '.mkv',
+  'audio/mpeg': '.mp3', 'audio/mp4': '.m4a', 'audio/ogg': '.ogg', 'audio/wav': '.wav',
+  'application/pdf': '.pdf',
+};
+
+function attachmentKind(name, contentType = '') {
+  const ct = contentType.toLowerCase();
+  if (ct.startsWith('video/')) return 'video';
+  if (ct.startsWith('image/')) return 'image';
+  if (ct.startsWith('audio/')) return 'audio';
+  const ext = extname((name ?? '').split(/[?#]/)[0]).toLowerCase();
+  if (VIDEO_EXTS.has(ext)) return 'video';
+  if (IMAGE_EXTS.has(ext)) return 'image';
+  if (AUDIO_EXTS.has(ext)) return 'audio';
+  return 'file';
+}
+
+function urlSource(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    if (host === 'graph.microsoft.com') return 'hosted';
+    if (host.endsWith('.sharepoint.com') || host.endsWith('.sharepoint-df.com') || host === '1drv.ms' || host === 'onedrive.live.com') return 'share';
+  } catch {
+    return null;
+  }
+  return 'url';
+}
+
+function extractHostedAttachments(html = '') {
+  const out = [];
+  const seen = new Set();
+  const tagRe = /<(img|video|source)\b[^>]*>/gi;
+  let match;
+  while ((match = tagRe.exec(html))) {
+    const tag = match[0];
+    const srcMatch = /\bsrc=(["'])(https:\/\/graph\.microsoft\.com\/[^"']+\/hostedContents\/[^"']+)\1/i.exec(tag);
+    if (!srcMatch) continue;
+    const url = srcMatch[2].replace(/&amp;/gi, '&');
+    if (seen.has(url)) continue;
+    seen.add(url);
+    const isVideo = match[1].toLowerCase() === 'video' || /AMSVideo/i.test(tag);
+    const kind = isVideo ? 'video' : 'image';
+    out.push({ id: `hosted-${out.length + 1}`, name: `${kind}-${out.length + 1}`, kind, source: 'hosted', url });
+  }
+  return out;
+}
+
+// Graph chatMessage -> { id, at, from, fromId, text, quote?, files, attachments }. System events and deleted messages -> null.
+export function normalize(m) {
   if (m.messageType !== 'message' || m.deletedDateTime) return null;
   let quote;
   const files = [];
+  const attachments = [];
   const cards = [];
   for (const a of m.attachments ?? []) {
-    if (a.contentType === 'messageReference') {
+    const ct = a.contentType ?? '';
+    if (ct === 'messageReference') {
       const c = parseJson(a.content);
       quote = { id: c?.messageId, from: c?.messageSender?.user?.displayName ?? '?', text: htmlToText(c?.messagePreview ?? '') };
-    } else if (a.contentType === 'reference') files.push(`file: ${a.name}`);
-    else if (a.contentType.includes('card') && cardText(a.content)) cards.push(`[card] ${cardText(a.content)}`);
-    else files.push(a.contentType.includes('card') ? 'card' : a.name ?? a.contentType);
+    } else if (ct === 'reference') {
+      const name = a.name || 'file';
+      if (a.contentUrl) {
+        attachments.push({ id: a.id ?? null, name, kind: attachmentKind(name), source: 'share', url: a.contentUrl });
+      } else {
+        files.push(`file: ${name}`);
+      }
+    } else if (ct.includes('card') && cardText(a.content)) {
+      cards.push(`[card] ${cardText(a.content)}`);
+    } else if (!ct.includes('card') && a.contentUrl && /^https:\/\//i.test(a.contentUrl)) {
+      const name = a.name || 'attachment';
+      const source = urlSource(a.contentUrl);
+      if (source) attachments.push({ id: a.id ?? null, name, kind: attachmentKind(name, ct), source, url: a.contentUrl, contentType: ct || undefined });
+      else files.push(name);
+    } else {
+      files.push(ct.includes('card') ? 'card' : a.name ?? (ct || 'attachment'));
+    }
+  }
+  if (m.body?.contentType === 'html' && m.body.content) {
+    attachments.push(...extractHostedAttachments(m.body.content));
   }
   const body = m.body?.contentType === 'html' ? htmlToText(m.body.content) : (m.body?.content ?? '').trim();
   const text = [body, ...cards].filter(Boolean).join('\n');
-  if (!text && !files.length) return null;
+  if (!text && !files.length && !attachments.length) return null;
   return {
     id: m.id,
     at: m.createdDateTime,
@@ -80,6 +153,7 @@ function normalize(m) {
     text,
     quote,
     files,
+    attachments,
   };
 }
 
@@ -343,6 +417,150 @@ export async function since(conv, iso) {
 export async function channelPosts(channel, count) {
   const { value } = await graph(`/teams/${channel.teamId}/channels/${enc(channel.channelId)}/messages?$top=${Math.min(count, 50)}`, { scopes: CHANNEL_SCOPES });
   return value.map(normalize).filter(Boolean).sort(byTime).slice(-count);
+}
+
+// ---- Attachments: download SharePoint/OneDrive files & videos and inline hostedContents to local disk.
+
+export function encodeShareUrl(url) {
+  return `u!${Buffer.from(url, 'utf-8').toString('base64').replace(/=+$/, '').replace(/\//g, '_').replace(/\+/g, '-')}`;
+}
+
+export function safeFilename(name, fallback = 'attachment') {
+  const base = (name ?? '').split(/[/\\]/).pop()?.replace(/[\x00-\x1f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').trim() || fallback;
+  if (base.length <= 120) return base;
+  const ext = extname(base);
+  const keep = ext && ext.length <= 16 ? ext : '';
+  return base.slice(0, 120 - keep.length) + keep;
+}
+
+const attachmentDir = (conv, messageId) => {
+  const key = conv.key ?? `${conv.channelId ?? conv.id}|${messageId}`;
+  return join(CACHE, 'attachments', createHash('sha1').update(`${key}|${messageId}`).digest('hex').slice(0, 16));
+};
+
+async function findCachedAttachment(dir, index, exactName) {
+  try {
+    if (exactName) {
+      const p = join(dir, `${index}-${exactName}`);
+      const s = await stat(p);
+      if (s.isFile() && s.size > 0) return { path: p, size: s.size };
+    }
+    const prefix = `${index}-`;
+    const match = (await readdir(dir)).find(f => f.startsWith(prefix) && !f.endsWith('.tmp'));
+    if (match) {
+      const p = join(dir, match);
+      const s = await stat(p);
+      if (s.isFile() && s.size > 0) return { path: p, size: s.size };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function fetchMessage(conv, messageId) {
+  let raw;
+  if (conv.kind === 'chat') {
+    raw = await graph(`/chats/${enc(conv.id)}/messages/${messageId}`);
+  } else {
+    const rootId = conv.rootId ?? messageId;
+    const base = `/teams/${conv.teamId}/channels/${enc(conv.channelId)}/messages/${rootId}`;
+    raw = await graph(messageId === rootId ? base : `${base}/replies/${messageId}`, { scopes: CHANNEL_SCOPES });
+  }
+  const normalized = normalize(raw);
+  if (!normalized) throw new Error(`message ${messageId} is deleted or not a regular message`);
+  return normalized;
+}
+
+async function resolveDest(dest, multi, defaultDir, index, filename) {
+  if (!dest) return join(defaultDir, `${index}-${filename}`);
+  if (multi || dest.endsWith('/') || dest.endsWith(sep)) return join(dest, `${index}-${filename}`);
+  const existing = await stat(dest).catch(() => null);
+  return existing?.isDirectory() ? join(dest, `${index}-${filename}`) : dest;
+}
+
+async function downloadOne(conv, messageId, att, index, { dest, multi = false } = {}) {
+  const defaultDir = attachmentDir(conv, messageId);
+  const initialName = safeFilename(att.name, `${att.kind}-${index}`);
+  if (!dest) {
+    const cached = await findCachedAttachment(defaultDir, index, extname(initialName) ? initialName : null);
+    if (cached) {
+      return { index, name: att.name, kind: att.kind, path: cached.path, size: cached.size, contentType: att.contentType ?? null, cached: true };
+    }
+  }
+
+  if (att.source === 'share') {
+    const encoded = encodeShareUrl(att.url);
+    const item = await graph(`/shares/${encoded}/driveItem`, { scopes: FILE_SCOPES });
+    if (item.folder && !item.file) throw new Error(`"${item.name ?? att.name}" is a folder, not a file`);
+    const finalName = safeFilename(item.name || att.name, `${att.kind}-${index}`);
+    const file = await resolveDest(dest, multi, defaultDir, index, finalName);
+    const dlUrl = item['@microsoft.graph.downloadUrl'];
+    const res = dlUrl
+      ? await graphDownload(dlUrl, file, { auth: false })
+      : await graphDownload(`/shares/${encoded}/driveItem/content`, file, { scopes: FILE_SCOPES });
+    return {
+      index,
+      name: item.name || att.name,
+      kind: attachmentKind(item.name || att.name, item.file?.mimeType ?? res.contentType),
+      path: res.path,
+      size: res.size,
+      contentType: item.file?.mimeType ?? res.contentType,
+      cached: false,
+    };
+  }
+
+  const pickDest = async (contentType) => {
+    const ext = extname(initialName) ? '' : (MIME_EXT[contentType.toLowerCase()] ?? '');
+    return resolveDest(dest, multi, defaultDir, index, initialName + ext);
+  };
+
+  if (att.source === 'hosted') {
+    const scopes = att.url.includes('/teams/') ? CHANNEL_SCOPES : CHAT_SCOPES;
+    const destIsDir = dest ? (multi || dest.endsWith('/') || dest.endsWith(sep) || !!(await stat(dest).catch(() => null))?.isDirectory()) : false;
+    const res = await graphDownload(att.url, (ct) => {
+      const ext = extname(initialName) ? '' : (MIME_EXT[ct.toLowerCase()] ?? '');
+      const name = initialName + ext;
+      if (!dest) return join(defaultDir, `${index}-${name}`);
+      return destIsDir ? join(dest, `${index}-${name}`) : dest;
+    }, { scopes, auth: true });
+    return { index, name: att.name, kind: attachmentKind(res.path, res.contentType), path: res.path, size: res.size, contentType: res.contentType, cached: false };
+  }
+
+  const file = await pickDest(att.contentType ?? '');
+  const res = await graphDownload(att.url, file, { auth: false });
+  return { index, name: att.name, kind: attachmentKind(att.name, res.contentType), path: res.path, size: res.size, contentType: res.contentType, cached: false };
+}
+
+export async function downloadMessageAttachments(conv, message, { index, dest } = {}) {
+  let msg = typeof message === 'string' ? null : message;
+  const messageId = typeof message === 'string' ? message : message.id;
+  if (!msg && conv.key) {
+    const hist = await load(historyFile(conv), { messages: [] });
+    msg = hist.messages.find(m => m.id === messageId) ?? null;
+  }
+  // Cache miss or legacy cache entry created before structured attachments were stored: fetch from Graph.
+  if (!msg || msg.attachments === undefined) {
+    msg = await fetchMessage(conv, messageId);
+  }
+  const list = msg.attachments ?? [];
+  if (!list.length) return [];
+  if (index !== undefined) {
+    if (index < 1 || index > list.length) {
+      throw new Error(`attachment #${index} does not exist (message ${messageId} has ${list.length} attachment${list.length === 1 ? '' : 's'})`);
+    }
+    return [await downloadOne(conv, messageId, list[index - 1], index, { dest, multi: false })];
+  }
+  const multi = list.length > 1;
+  const results = [];
+  for (let i = 0; i < list.length; i++) {
+    try {
+      results.push(await downloadOne(conv, messageId, list[i], i + 1, { dest, multi }));
+    } catch (e) {
+      results.push({ index: i + 1, name: list[i].name, kind: list[i].kind, error: e.message });
+    }
+  }
+  return results;
 }
 
 // Graph only serves thread roots on the /chats route; for a reply, its 400 error names the root:
