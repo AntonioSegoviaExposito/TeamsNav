@@ -75,19 +75,24 @@ describe('teams_download safety', () => {
     assert.deepEqual(await readFile(res.path), Buffer.from('PNGDATA'));
   });
 
-  it('refuses a symlink inside the root that points outside', async () => {
+  it('refuses a symlink (including a dangling symlink) inside the root that points outside', async () => {
     const link = join(root, 'link');
     await symlink(outside, link, 'junction');
     await assert.rejects(download('12', [hostedAttachment(1)], { index: 1, dest: 'link/stolen.png' }), /inside the download folder/);
     await assert.rejects(download('12', [hostedAttachment(1)], { index: 1, dest: link }), /inside the download folder/);
+
+    const dangling = join(root, 'dangling');
+    await symlink(join(outside, 'missing-dir'), dangling);
+    await assert.rejects(download('12b', [hostedAttachment(1)], { index: 1, dest: 'dangling/sub/stolen.png' }), /inside the download folder/);
     assert.deepEqual(await readdir(outside), []);
   });
 
-  it('never overwrites an existing file', async () => {
+  it('never overwrites an existing file and fails before fetching', async () => {
     const target = join(root, 'keep.png');
     await writeFile(target, 'ORIGINAL');
     await assert.rejects(download('13', [hostedAttachment(1)], { index: 1, dest: 'keep.png' }), /already exists/);
     assert.equal(await readFile(target, 'utf-8'), 'ORIGINAL');
+    assert.deepEqual(calls, []);
     assert.deepEqual((await readdir(root)).filter(f => f.endsWith('.tmp')), []);
   });
 

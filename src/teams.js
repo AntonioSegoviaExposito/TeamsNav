@@ -1,5 +1,5 @@
 import { createHash } from 'crypto';
-import { mkdir, readdir, realpath, stat } from 'fs/promises';
+import { lstat, mkdir, readdir, realpath, stat } from 'fs/promises';
 import { homedir } from 'os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'path';
 import { CACHE, CHANNEL_SCOPES, CHAT_SCOPES, FILE_SCOPES, accessToken, graph, graphDownload, load, save } from './graph.js';
@@ -465,7 +465,7 @@ const isInside = (root, path) => {
 async function confine(file) {
   const root = downloadRoot();
   const path = resolve(root, file);
-  const outside = () => new Error(`dest must be inside the download folder ${root} (set TEAMS_NAV_DOWNLOAD_DIR to change it)`);
+  const outside = () => new Error(`dest must be inside the download folder ${root}`);
   if (!isInside(root, path)) throw outside();
   await mkdir(root, { recursive: true, mode: 0o700 });
   const realRoot = await realpath(root);
@@ -476,6 +476,7 @@ async function confine(file) {
       return path;
     } catch (e) {
       if (e.code !== 'ENOENT' || dirname(probe) === probe) throw e;
+      if (await lstat(probe).then(() => true, () => false)) throw outside(); // dangling symlink
       probe = dirname(probe);
     }
   }
@@ -524,7 +525,11 @@ async function resolveDest(dest, multi, defaultDir, index, filename) {
   if (!dest) return join(defaultDir, `${index}-${filename}`);
   const target = resolve(downloadRoot(), dest);
   const isDir = multi || dest.endsWith('/') || dest.endsWith(sep) || (await stat(target).catch(() => null))?.isDirectory();
-  return confine(isDir ? join(target, `${index}-${filename}`) : target);
+  const file = await confine(isDir ? join(target, `${index}-${filename}`) : target);
+  if (await lstat(file).then(() => true, () => false)) {
+    throw new Error(`${file} already exists; not overwriting it (pick another dest)`);
+  }
+  return file;
 }
 
 async function downloadOne(conv, messageId, att, index, { dest, multi = false, budget = newDownloadBudget() } = {}) {
@@ -539,10 +544,10 @@ async function downloadOne(conv, messageId, att, index, { dest, multi = false, b
 
   if (dest) await resolveDest(dest, multi, defaultDir, index, initialName); // reject a bad dest before any download
   if (att.source === 'url' && !allowExternalUrls()) {
-    throw new Error(`refusing to download from ${new URL(att.url).hostname}: only Microsoft Graph, SharePoint and OneDrive links are fetched (set TEAMS_NAV_ALLOW_EXTERNAL_URLS=1 to allow other hosts)`);
+    throw new Error(`refusing to download from ${new URL(att.url).hostname}: only Microsoft Graph, SharePoint and OneDrive links are fetched`);
   }
   if (budget.remaining <= 0) {
-    throw new Error(`not downloaded: limit of ${budget.max} attachments per call reached (TEAMS_NAV_MAX_ATTACHMENTS); use teams_download for the rest`);
+    throw new Error(`not downloaded: limit of ${budget.max} attachments per call reached; use teams_download for the rest`);
   }
   budget.remaining--;
   const exclusive = !!dest;

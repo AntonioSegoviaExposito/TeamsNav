@@ -8,10 +8,6 @@ MCP server that lets an agent search, read and write Microsoft Teams messages th
 |----------|---------|---------|
 | `TENANT` | `organizations` | Microsoft Entra tenant (domain or id), e.g. `contoso.com` |
 | `CLIENT_ID` | `14d82eec-204b-4c2f-b7e8-296a70dab67e` | Public client for the device-code sign-in. Default is Microsoft Graph Command Line Tools; no secret. |
-| `TEAMS_NAV_DOWNLOAD_DIR` | `~/Downloads/TeamsNav` | Folder that `teams_download`'s `dest` must stay inside (relative `dest` values are relative to it). |
-| `TEAMS_NAV_MAX_DOWNLOAD_MB` | `100` | Largest single download; bigger ones are aborted and removed. |
-| `TEAMS_NAV_MAX_ATTACHMENTS` | `10` | Most attachments fetched by one tool call (`teams_read` with `downloadAttachments` shares it across all returned messages). |
-| `TEAMS_NAV_ALLOW_EXTERNAL_URLS` | unset | Set to `1` to also download attachments hosted outside Microsoft Graph, SharePoint and OneDrive. |
 
 opencode (`~/.config/opencode/opencode.json`):
 
@@ -59,7 +55,7 @@ The first tool call returns a Microsoft device-code message (URL + code). The ag
 | `teams_chats` | Recent chats (defaults to `1:1`, excludes hidden; supports `type`, `includeHidden`, `maxMembers`, `query`) with handle, type, last message and `[unread]` |
 | `teams_search` | Keyword search over chat and channel messages (filterable by `type`, `from`, `after`, `before`), each result with its message handle |
 | `teams_read` | Latest messages of a chat or channel, or the messages before and after a given message (channel messages are read inside their thread). Pass `downloadAttachments: true` to also download attached files, videos and inline images |
-| `teams_download` | Download attached files, videos or inline images of a message (`<handle>/<messageId>`) to local files and return their paths. `dest` must be inside `TEAMS_NAV_DOWNLOAD_DIR`, and existing files are never overwritten |
+| `teams_download` | Download attached files, videos or inline images of a message (`<handle>/<messageId>`) to local files and return their paths. Custom `dest` paths stay inside `~/Downloads/TeamsNav` and never overwrite existing files |
 | `teams_send` | Send a message to a chat. Prefixed with 🤖 unless `belikehuman` is true. `text` and `message` are aliases; passing both is an error |
 | `teams_chat_mode` | `start` / `wait` / `reply` / `stop` on the user's behalf. Same 🤖 prefix and `text`/`message` rules as `teams_send` |
 
@@ -92,3 +88,4 @@ A chat's cached history is a contiguous span that grows backwards as older messa
 - Channels are read-only.
 - `teams_chats` filtering looks at the 500 most recent chats.
 - Reading around a very old message pages back through the chat 1,000 messages per call. When the message is further back, the tool says so and the next call continues from there.
+- Custom `dest` paths in `teams_download` are confined to `~/Downloads/TeamsNav` (override with `TEAMS_NAV_DOWNLOAD_DIR`) and never overwrite existing files. Downloads cap at 100 MB and 10 attachments per call, and non-Microsoft attachment URLs are refused by default.

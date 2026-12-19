@@ -198,7 +198,7 @@ tool(
       'Download files, videos, or inline images attached to a Teams message to local files and return their paths.',
       '- target: message handle (<handle>/<messageId>, from teams_read or teams_search).',
       '- index: 1-based attachment number shown in teams_read (e.g. #1). Omit to download all attachments of the message.',
-      '- dest: optional file path (for a single attachment) or directory path inside the download folder (TEAMS_NAV_DOWNLOAD_DIR, default ~/Downloads/TeamsNav); relative paths are relative to it, anything outside is refused and existing files are never overwritten. Defaults to the TeamsNav cache folder.',
+      '- dest: optional file path (for a single attachment) or directory path inside the download folder (~/Downloads/TeamsNav by default); relative paths are relative to it, anything outside is refused and existing files are never overwritten. Defaults to the TeamsNav cache folder.',
       'OneDrive/SharePoint file and video attachments require Files.Read.All permission; inline images use existing chat/channel permissions.',
     ].join('\n'),
     inputSchema: {

@@ -194,10 +194,10 @@ export async function graph(path, { method = 'GET', body, scopes = CHAT_SCOPES }
 
 const maxDownloadBytes = () => {
   const mb = Number(process.env.TEAMS_NAV_MAX_DOWNLOAD_MB);
-  return (mb > 0 ? mb : 100) * 1024 * 1024;
+  return (Number.isFinite(mb) && mb > 0 ? mb : 100) * 1024 * 1024;
 };
 
-const tooLarge = (max) => new Error(`download is larger than the ${max / 1024 / 1024} MB limit (raise TEAMS_NAV_MAX_DOWNLOAD_MB to allow it)`);
+const tooLarge = (max) => new Error(`download is larger than the ${max / 1024 / 1024} MB limit`);
 
 // Stops a stream once it carries more than `max` bytes.
 function capBytes(max) {
