@@ -167,9 +167,12 @@ tool(
     const baseHead = `${conv.kind.toUpperCase()} ${conv.handle}  ·  ${conv.title}`;
     const head = `${baseHead}  ·  now ${when(now)}`;
     if (conv.kind === 'channel') {
-      const posts = await channelPosts(conv, before ?? 20);
+      const count = before ?? 20;
+      const { posts, more } = await channelPosts(conv, count);
       const dls = downloadAttachments ? await fetchDownloadsFor(conv, posts) : new Map();
-      return [`${baseHead}  ·  latest ${posts.length} posts  ·  now ${when(now)}`, '', ...posts.map(m => line(conv.handle, m, myId, { downloads: dls.get(m.id) }))].join('\n');
+      const lines = posts.map(m => line(conv.handle, m, myId, { downloads: dls.get(m.id) }));
+      if (more) lines.unshift(`… older posts not shown (before is ${count}${count < 100 ? '; raise it, up to 100, to see more' : ', the maximum'})`);
+      return [`${baseHead}  ·  latest ${posts.length} posts  ·  now ${when(now)}`, '', ...lines].join('\n');
     }
     if (!conv.messageId) {
       const { messages, older } = await latest(conv, before ?? 20);
@@ -324,15 +327,15 @@ tool(
       arm(session);
     }
     if (!session) throw new Error(`chat mode is not on in ${conv.handle}; use action "start" first`);
+    // An omitted flag keeps the session's choice, so every message of the session is stamped the same way.
+    if (belikehuman !== undefined) session.belikehuman = asHuman;
     if (action === 'stop') {
-      session.belikehuman = asHuman;
       await close(session, body ?? 'Chat mode off.');
       return `${head}  ·  off`;
     }
-    if (belikehuman !== undefined) session.belikehuman = asHuman;
     if (action === 'reply') {
       if (!body) throw new Error('reply needs `text` or `message`');
-      await send(conv, stamp(body, asHuman));
+      await send(conv, stamp(body, session.belikehuman));
       arm(session);
     }
     const incoming = await waitFor(session, seconds, extra);
