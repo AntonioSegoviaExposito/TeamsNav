@@ -55,7 +55,7 @@ The first tool call returns a Microsoft device-code message (URL + code). The ag
 | `teams_chats` | Recent chats (defaults to `1:1`, excludes hidden; supports `type`, `includeHidden`, `maxMembers`, `query`) with handle, type, last message and `[unread]` |
 | `teams_search` | Keyword search over chat and channel messages (filterable by `type`, `from`, `after`, `before`), each result with its message handle |
 | `teams_read` | Latest messages of a chat or channel, or the messages before and after a given message (channel messages are read inside their thread). Pass `downloadAttachments: true` to also download attached files, videos and inline images |
-| `teams_download` | Download attached files, videos or inline images of a message (`<handle>/<messageId>`) to local files and return their paths |
+| `teams_download` | Download attached files, videos or inline images of a message (`<handle>/<messageId>`) to local files and return their paths. Custom `dest` paths stay inside `~/Downloads/TeamsNav` and never overwrite existing files |
 | `teams_send` | Send a message to a chat. Prefixed with 🤖 unless `belikehuman` is true. `text` and `message` are aliases; passing both is an error |
 | `teams_chat_mode` | `start` / `wait` / `reply` / `stop` on the user's behalf. Same 🤖 prefix and `text`/`message` rules as `teams_send` |
 
@@ -88,3 +88,4 @@ A chat's cached history is a contiguous span that grows backwards as older messa
 - Channels are read-only.
 - `teams_chats` filtering looks at the 500 most recent chats.
 - Reading around a very old message pages back through the chat 1,000 messages per call. When the message is further back, the tool says so and the next call continues from there.
+- Custom `dest` paths in `teams_download` are confined to `~/Downloads/TeamsNav` (override with `TEAMS_NAV_DOWNLOAD_DIR`) and never overwrite existing files. Downloads cap at 100 MB and 10 attachments per call, and non-Microsoft attachment URLs are refused by default.

@@ -3,7 +3,7 @@ import { createWriteStream } from 'fs';
 import { mkdir, readFile, rename, stat, unlink, writeFile } from 'fs/promises';
 import { tmpdir } from 'os';
 import { dirname, join } from 'path';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'stream';
 import { pipeline } from 'stream/promises';
 
 const TENANT = process.env.TENANT || 'organizations';
@@ -192,7 +192,28 @@ export async function graph(path, { method = 'GET', body, scopes = CHAT_SCOPES }
   }
 }
 
-export async function graphDownload(path, dest, { scopes = CHAT_SCOPES, auth: useAuth = true } = {}) {
+const maxDownloadBytes = () => {
+  const mb = Number(process.env.TEAMS_NAV_MAX_DOWNLOAD_MB);
+  return (Number.isFinite(mb) && mb > 0 ? mb : 100) * 1024 * 1024;
+};
+
+const tooLarge = (max) => new Error(`download is larger than the ${max / 1024 / 1024} MB limit`);
+
+// Stops a stream once it carries more than `max` bytes.
+function capBytes(max) {
+  let seen = 0;
+  return new Transform({
+    transform(chunk, _enc, done) {
+      seen += chunk.length;
+      done(seen > max ? tooLarge(max) : null, chunk);
+    },
+  });
+}
+
+// `dest` is a path or a (possibly async) function of the content type. With `exclusive` the file is created with
+// the "wx" flag, so an existing file is never overwritten; otherwise it is written to a temp file and renamed.
+export async function graphDownload(path, dest, { scopes = CHAT_SCOPES, auth: useAuth = true, exclusive = false } = {}) {
+  const max = maxDownloadBytes();
   const url = path.startsWith('https://') ? path : GRAPH + path;
   let refreshed = false;
   for (let attempt = 0; ; attempt++) {
@@ -214,15 +235,20 @@ export async function graphDownload(path, dest, { scopes = CHAT_SCOPES, auth: us
       const message = data?.error?.message ?? res.statusText;
       throw Object.assign(new Error(`Graph ${res.status} on GET ${url.split('?')[0].replace(GRAPH, '')}: ${message}`), { status: res.status, graphMessage: message });
     }
+    if (Number(res.headers.get('content-length')) > max) {
+      await res.body?.cancel?.().catch(() => {});
+      throw tooLarge(max);
+    }
     const contentType = res.headers.get('content-type')?.split(';')[0].trim() || 'application/octet-stream';
-    const file = typeof dest === 'function' ? dest(contentType) : dest;
+    const file = typeof dest === 'function' ? await dest(contentType) : dest;
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
-    const tmp = `${file}.${process.pid}.${++tmpSeq}.${randomBytes(4).toString('hex')}.tmp`;
+    const tmp = exclusive ? file : `${file}.${process.pid}.${++tmpSeq}.${randomBytes(4).toString('hex')}.tmp`;
     try {
-      if (res.body) await pipeline(Readable.fromWeb(res.body), createWriteStream(tmp, { mode: 0o600 }));
-      else await writeFile(tmp, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
-      await rename(tmp, file);
+      const source = res.body ? Readable.fromWeb(res.body) : Readable.from([Buffer.from(await res.arrayBuffer())]);
+      await pipeline(source, capBytes(max), createWriteStream(tmp, { mode: 0o600, flags: exclusive ? 'wx' : 'w' }));
+      if (!exclusive) await rename(tmp, file);
     } catch (e) {
+      if (e.code === 'EEXIST' && exclusive) throw new Error(`${file} already exists; not overwriting it (pick another dest)`);
       await unlink(tmp).catch(() => {});
       throw e;
     }
