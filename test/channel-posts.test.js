@@ -81,4 +81,11 @@ describe('channelPosts', () => {
     assert.equal(urls.length, 2);
     assert.equal(more, false);
   });
+
+  it('returns empty without network calls when count is 0', async () => {
+    const { posts, more } = await run(fakeChannel(10), 0);
+    assert.deepEqual(posts, []);
+    assert.equal(more, false);
+    assert.equal(urls.length, 0);
+  });
 });

@@ -417,6 +417,7 @@ export async function since(conv, iso) {
 // The latest `count` posts of a channel, oldest first. Graph serves 50 per page, so follow the next links;
 // `more` tells whether older posts exist that were not returned.
 export async function channelPosts(channel, count) {
+  if (count <= 0) return { posts: [], more: false };
   const opts = { scopes: CHANNEL_SCOPES };
   const posts = [];
   let url = `/teams/${channel.teamId}/channels/${enc(channel.channelId)}/messages?$top=${Math.min(count, 50)}`;

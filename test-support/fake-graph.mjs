@@ -19,7 +19,7 @@ globalThis.fetch = async (input, init = {}) => {
   const url = new URL(String(input));
   const method = init.method ?? 'GET';
   const path = decodeURIComponent(url.pathname).replace(/^\/v1\.0/, '');
-  const body = init.body ? JSON.parse(init.body) : undefined;
+  const body = typeof init.body === 'string' ? JSON.parse(init.body) : init.body ? String(init.body) : undefined;
   if (process.env.FAKE_GRAPH_LOG) appendFileSync(process.env.FAKE_GRAPH_LOG, `${JSON.stringify({ method, path, body })}\n`);
 
   if (path === '/me') return json(ME);

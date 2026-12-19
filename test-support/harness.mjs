@@ -11,7 +11,13 @@ export async function startServer({ log, env = {} } = {}) {
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: ['--import', pathToFileURL(join(here, 'fake-graph.mjs')).href, join(here, '..', 'src', 'server.js')],
-    env: { ...(log && { FAKE_GRAPH_LOG: log }), ...env },
+    env: {
+      ...(process.env.TMPDIR && { TMPDIR: process.env.TMPDIR }),
+      ...(process.env.TEMP && { TEMP: process.env.TEMP }),
+      ...(process.env.TMP && { TMP: process.env.TMP }),
+      ...(log && { FAKE_GRAPH_LOG: log }),
+      ...env,
+    },
   });
   const client = new Client({ name: 'teams-nav-test', version: '0.0.0' });
   await client.connect(transport);
